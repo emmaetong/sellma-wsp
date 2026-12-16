@@ -122,18 +122,23 @@ def write_sweep(sweep: pd.DataFrame, out: Path) -> pd.DataFrame:
 
 
 # comparators
-def comparators(exp: Experiment, targets: list[State], cf_items, rng_seed: int
-                ) -> tuple[list[dict], list[dict], pd.DataFrame]:
+def comparators(exp: Experiment, targets: list[State], cf_items, rng_seed: int,
+                fixed_alpha: float | None = None) -> tuple[list[dict], list[dict], pd.DataFrame]:
     tc = exp.cfg.transfer
     rows, examples = [], []
     print("Building source direction from", tc.source_pairs, "matched pairs ...")
     D = build_source_direction(exp)
     source_grad_steps = tc.source_pairs * 2 * tc.source_steps
 
-    # Task vector: one global alpha chosen on dev (one scoring pass per alpha per target).
-    dev = np.array([[exp.eval_split(exp.edit(s, D, a), "dev")["accuracy"] for a in tc.edit_alphas] for s in targets])
-    alpha = float(tc.edit_alphas[int(np.argmax(dev.mean(0)))])
-    print("Task-vector alpha (dev-selected):", alpha)
+    if fixed_alpha is not None:
+        alpha, alpha_passes = fixed_alpha, 0
+        print("Task-vector alpha (fixed by --alpha):", alpha)
+    else:
+        # Task vector: one global alpha chosen on dev (one scoring pass per alpha per target).
+        dev = np.array([[exp.eval_split(exp.edit(s, D, a), "dev")["accuracy"] for a in tc.edit_alphas]
+                        for s in targets])
+        alpha, alpha_passes = float(tc.edit_alphas[int(np.argmax(dev.mean(0)))]), len(tc.edit_alphas)
+        print("Task-vector alpha (dev-selected):", alpha)
 
     # Fine-tuning: one global step count chosen on dev.
     ft = [exp.train_checkpoints(s, exp.data.correct_data["train"], seed=810000 + j * 131,
@@ -149,7 +154,7 @@ def comparators(exp: Experiment, targets: list[State], cf_items, rng_seed: int
         g = g / g.norm() * D.norm()
         cands = [
             ("unchanged", None, s, 0, 0, 0),
-            ("task_vector", alpha, exp.edit(s, D, alpha), len(tc.edit_alphas), 0, source_grad_steps),
+            ("task_vector", alpha, exp.edit(s, D, alpha), alpha_passes, 0, source_grad_steps),
             ("random_equal_norm", alpha, exp.edit(s, g, alpha), 0, 0, 0),
             ("fine_tune", ft_steps, ft[j][ft_steps], len(FT_CHECKPOINTS), ft_steps, 0),
         ]
@@ -231,6 +236,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="comma-separated forward-pass budgets (default 10,25,50 as in the article; 0 = weights only)")
     p.add_argument("--python-runs", type=int, default=40, help="Python runs per session (default 40)")
     p.add_argument("--max-turns", type=int, default=None)
+    p.add_argument("--alpha", type=float, default=None,
+                   help="fix the task-vector/random-edit strength instead of selecting it on dev accuracy")
     p.add_argument("--no-agent", action="store_true", help="only compute the comparison methods")
     g = p.add_argument_group("LLM (free: local Ollama by default, or any OpenAI-compatible endpoint)")
     g.add_argument("--backend", choices=["ollama", "openai"], default="ollama")
@@ -269,7 +276,8 @@ def main(argv: list[str] | None = None) -> None:
         run_config["llm"] = make_backend(llm_cfg).describe()
     (out / "run_config.json").write_text(json.dumps(run_config, indent=2, ensure_ascii=False))
 
-    rows, examples, sweep = comparators(exp, targets, cf_items, rng_seed=cfg.transfer.seed)
+    rows, examples, sweep = comparators(exp, targets, cf_items, rng_seed=cfg.transfer.seed,
+                                        fixed_alpha=args.alpha)
     df = write_results(rows, examples, out)
     sweep_means = write_sweep(sweep, out)
     if not args.no_agent:
